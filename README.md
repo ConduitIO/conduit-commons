@@ -40,7 +40,12 @@ macOS. SQLite on macOS uses `F_FULLFSYNC` through the pragmas above. Badger
 syncs its memory-mapped log files with `msync(MS_SYNC)`, which reaches stable
 storage on Linux but does not flush the drive cache on macOS, so on macOS the
 badger store also issues `fcntl(F_FULLFSYNC)` after every successful commit and
-returns its error if it fails. That costs one drive flush per commit on macOS.
+returns its error if it fails. There is no fallback to a plain `fsync`, which
+does not flush the drive cache on macOS. `badger.New` probes `F_FULLFSYNC` once
+and refuses to open (`ErrDurabilityUnsupported`, code
+`BADGER_DURABILITY_UNSUPPORTED`) on a volume that does not support it; the
+explicit opt-out is `AllowUnsyncedCommits()`. That costs one drive flush per
+commit on macOS.
 
 What is tested: the effective options and pragmas read back from an opened
 store, and (macOS) that the flush is issued after each commit, skipped under

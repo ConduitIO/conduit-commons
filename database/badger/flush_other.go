@@ -21,3 +21,6 @@ package badger
 func newFlusher(string) (flush, closeFn func() error, err error) {
 	return nil, nil, nil
 }
+
+// probeFlusher has nothing to probe off macOS.
+func probeFlusher(func() error, string) error { return nil }

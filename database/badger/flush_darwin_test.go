@@ -20,28 +20,37 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/matryer/is"
 	"github.com/rs/zerolog"
+	"golang.org/x/sys/unix"
 )
 
-// stubFullFsync replaces the F_FULLFSYNC call for one test. The real call is
-// still made unless fail is non-nil, so the counter observes real wiring.
-func stubFullFsync(t *testing.T, fail error) *atomic.Int32 {
+// fsyncStub replaces the F_FULLFSYNC call for one test. The real call is made
+// unless an error is set, so the counter observes real wiring.
+type fsyncStub struct {
+	n   atomic.Int32
+	err atomic.Pointer[error]
+}
+
+func (s *fsyncStub) failWith(err error) { s.err.Store(&err) }
+
+func stubFullFsync(t *testing.T) *fsyncStub {
 	t.Helper()
-	var n atomic.Int32
+	s := &fsyncStub{}
 	orig := fcntlFullFsync
 	fcntlFullFsync = func(fd uintptr) error {
-		n.Add(1)
-		if fail != nil {
-			return fail
+		s.n.Add(1)
+		if e := s.err.Load(); e != nil {
+			return *e
 		}
 		return orig(fd)
 	}
 	t.Cleanup(func() { fcntlFullFsync = orig })
-	return &n
+	return s
 }
 
 func openForTest(t *testing.T, opts ...Option) *DB {
@@ -54,6 +63,16 @@ func openForTest(t *testing.T, opts ...Option) *DB {
 	return db
 }
 
+// openStubbed opens a store and returns it with the stub's counter reset past
+// the probe New runs.
+func openStubbed(t *testing.T, opts ...Option) (*DB, *fsyncStub) {
+	t.Helper()
+	s := stubFullFsync(t)
+	db := openForTest(t, opts...)
+	s.n.Store(0)
+	return db, s
+}
+
 // TestDarwinFullFsync_IssuedAfterCommit fails when the store does not issue
 // F_FULLFSYNC after a commit (conduit#3470, macOS: msync alone does not flush
 // the drive cache), and when the opt-out stops skipping it.
@@ -61,32 +80,29 @@ func TestDarwinFullFsync_IssuedAfterCommit(t *testing.T) {
 	ctx := context.Background()
 	t.Run("transaction commit", func(t *testing.T) {
 		is := is.New(t)
-		n := stubFullFsync(t, nil)
-		db := openForTest(t)
+		db, n := openStubbed(t)
 		txn, txCtx, err := db.NewTransaction(ctx, true)
 		is.NoErr(err)
 		is.NoErr(db.Set(txCtx, "k", []byte("v")))
-		is.Equal(n.Load(), int32(0)) // staging a write flushes nothing
+		is.Equal(n.n.Load(), int32(0)) // staging a write flushes nothing
 		is.NoErr(txn.Commit())
-		is.Equal(n.Load(), int32(1))
+		is.Equal(n.n.Load(), int32(1))
 	})
 	t.Run("set outside a transaction", func(t *testing.T) {
 		is := is.New(t)
-		n := stubFullFsync(t, nil)
-		db := openForTest(t)
+		db, n := openStubbed(t)
 		is.NoErr(db.Set(ctx, "k", []byte("v")))
-		is.Equal(n.Load(), int32(1))
+		is.Equal(n.n.Load(), int32(1))
 	})
 	t.Run("opt-out skips it", func(t *testing.T) {
 		is := is.New(t)
-		n := stubFullFsync(t, nil)
-		db := openForTest(t, AllowUnsyncedCommits())
+		db, n := openStubbed(t, AllowUnsyncedCommits())
 		txn, txCtx, err := db.NewTransaction(ctx, true)
 		is.NoErr(err)
 		is.NoErr(db.Set(txCtx, "k", []byte("v")))
 		is.NoErr(txn.Commit())
 		is.NoErr(db.Set(ctx, "k2", []byte("v")))
-		is.Equal(n.Load(), int32(0))
+		is.Equal(n.n.Load(), int32(0))
 	})
 }
 
@@ -98,8 +114,8 @@ func TestDarwinFullFsync_FailureIsReturned(t *testing.T) {
 
 	t.Run("transaction commit", func(t *testing.T) {
 		is := is.New(t)
-		stubFullFsync(t, boom)
-		db := openForTest(t)
+		db, stub := openStubbed(t)
+		stub.failWith(boom)
 		txn, txCtx, err := db.NewTransaction(ctx, true)
 		is.NoErr(err)
 		is.NoErr(db.Set(txCtx, "k", []byte("v")))
@@ -107,8 +123,49 @@ func TestDarwinFullFsync_FailureIsReturned(t *testing.T) {
 	})
 	t.Run("set outside a transaction", func(t *testing.T) {
 		is := is.New(t)
-		stubFullFsync(t, boom)
-		db := openForTest(t)
+		db, stub := openStubbed(t)
+		stub.failWith(boom)
 		is.True(errors.Is(db.Set(ctx, "k", []byte("v")), boom))
+	})
+}
+
+// TestDarwinFullFsync_UnsupportedFailsClosed fails if the store falls back to
+// plain fsync (not power-loss durable on macOS) or opens on a volume where
+// F_FULLFSYNC does not work.
+func TestDarwinFullFsync_UnsupportedFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	t.Run("New refuses, naming the opt-out", func(t *testing.T) {
+		is := is.New(t)
+		stub := stubFullFsync(t)
+		stub.failWith(unix.ENOTSUP)
+		_, err := New(zerolog.Nop(), filepath.Join(t.TempDir(), "badger.db"))
+		is.True(errors.Is(err, ErrDurabilityUnsupported))
+		is.True(strings.Contains(err.Error(), "BADGER_DURABILITY_UNSUPPORTED"))
+		is.True(strings.Contains(err.Error(), "AllowUnsyncedCommits()"))
+		is.Equal(stub.n.Load(), int32(1)) // no fallback retry
+	})
+	t.Run("New refuses on another probe error", func(t *testing.T) {
+		is := is.New(t)
+		stubFullFsync(t).failWith(unix.EIO)
+		_, err := New(zerolog.Nop(), filepath.Join(t.TempDir(), "badger.db"))
+		is.True(errors.Is(err, unix.EIO))
+	})
+	t.Run("opt-out opens without probing", func(t *testing.T) {
+		is := is.New(t)
+		stub := stubFullFsync(t)
+		stub.failWith(unix.ENOTSUP)
+		db := openForTest(t, AllowUnsyncedCommits())
+		is.NoErr(db.Set(ctx, "k", []byte("v")))
+		is.Equal(stub.n.Load(), int32(0))
+	})
+	t.Run("ENOTSUP at commit is an error, not a fallback", func(t *testing.T) {
+		is := is.New(t)
+		db, stub := openStubbed(t)
+		stub.failWith(unix.ENOTSUP)
+		txn, txCtx, err := db.NewTransaction(ctx, true)
+		is.NoErr(err)
+		is.NoErr(db.Set(txCtx, "k", []byte("v")))
+		is.True(errors.Is(txn.Commit(), unix.ENOTSUP))
+		is.True(errors.Is(db.Set(ctx, "k2", []byte("v")), unix.ENOTSUP))
 	})
 }

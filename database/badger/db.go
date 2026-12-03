@@ -100,6 +100,16 @@ func (d *DB) AbandonedWrites() AbandonedWriteStats {
 
 var _ database.DB = (*DB)(nil)
 
+const codeDurabilityUnsupported = "BADGER_DURABILITY_UNSUPPORTED"
+
+// ErrDurabilityUnsupported is returned (wrapped) by New when the store cannot
+// make commits power-loss durable on this filesystem: today, macOS volumes
+// that do not support fcntl(F_FULLFSYNC). The message carries the code
+// BADGER_DURABILITY_UNSUPPORTED. Move the data directory to a local volume, or
+// pass AllowUnsyncedCommits to accept losing recent commits on power loss.
+var ErrDurabilityUnsupported = errors.New("badger: [" + codeDurabilityUnsupported +
+	"] cannot make commits power-loss durable; use a local volume or open with AllowUnsyncedCommits()")
+
 // Option customizes New.
 type Option func(*badger.Options)
 
@@ -127,7 +137,9 @@ func AllowUnsyncedCommits() Option {
 // memory-mapped files. On Linux that reaches stable storage. On macOS it does
 // not flush the drive's write cache, so after every successful commit the store
 // also issues fcntl(F_FULLFSYNC) (one drive flush per commit), and Commit
-// returns that call's error if it fails. Tested: the flush is issued after a
+// returns that call's error if it fails. There is no fallback to a plain fsync.
+// New probes F_FULLFSYNC once and returns ErrDurabilityUnsupported if the
+// volume does not support it; AllowUnsyncedCommits is the opt-out. Tested: the flush is issued after a
 // commit and its failure is returned (flush_darwin_test.go). Not tested: an
 // actual power cut, on any platform here. Pass AllowUnsyncedCommits to trade
 // this away.
@@ -154,6 +166,13 @@ func New(l zerolog.Logger, path string, opts ...Option) (*DB, error) {
 		if err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("badger: could not set up durable commits: %w", err)
+		}
+		if flush != nil {
+			if err := probeFlusher(flush, opt.Dir); err != nil {
+				_ = closeFlush()
+				_ = db.Close()
+				return nil, err
+			}
 		}
 	}
 
