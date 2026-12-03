@@ -26,10 +26,16 @@ contains `Property` with `RAPID_CHECKS=20000`.
 
 `database/badger` and `database/sqlite` are durable on commit by default:
 badger opens with `SyncWrites: true` and SQLite runs WAL with
-`synchronous=FULL`, so `Commit` returns only after the write is on stable
+`synchronous=FULL` (plus `fullfsync` and `checkpoint_fullfsync`, which make
+macOS flush the drive cache), so `Commit` returns only after the write is on stable
 storage and survives a power loss, not only a process crash. This costs one
 fsync per commit (measured in
 [ConduitIO/conduit#3477](https://github.com/ConduitIO/conduit/pull/3477)).
 Both constructors take an `AllowUnsyncedCommits()` option that restores the
 old process-crash-only behavior; it is for callers that accept losing the tail
 of committed state on a machine crash. Postgres is unchanged.
+
+Platform note: the power-loss guarantee is verified on Linux. SQLite on macOS
+uses `F_FULLFSYNC` through the pragmas above. Badger syncs its memory-mapped
+log files with `msync(MS_SYNC)`, which does not document a drive-cache flush
+on macOS, so there the guarantee is not claimed beyond an OS crash.

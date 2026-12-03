@@ -116,7 +116,14 @@ func AllowUnsyncedCommits() Option {
 // write is on stable storage. A position committed before an upstream ack was
 // released is therefore still there after a power loss (invariants 1, 2, 3 and
 // 5 of the Conduit data-integrity rules). The price is one fsync per commit.
-// A failed fsync is returned by Commit. Pass AllowUnsyncedCommits to trade
+// A failed fsync is returned by Commit.
+//
+// Platform caveat: badger syncs its WAL and value log with msync(MS_SYNC) on
+// the memory-mapped files, not with os.File.Sync (which uses F_FULLFSYNC on
+// darwin). On Linux that reaches stable storage. On macOS msync does not
+// document a drive-cache flush, so the power-loss guarantee is stated and
+// tested for Linux only; on macOS a commit survives an OS crash but this
+// package does not claim it survives a power cut. Pass AllowUnsyncedCommits to trade
 // this away.
 func New(l zerolog.Logger, path string, opts ...Option) (*DB, error) {
 	opt := badger.DefaultOptions(path)

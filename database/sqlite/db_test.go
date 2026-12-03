@@ -39,7 +39,7 @@ func TestDB(t *testing.T) {
 
 // TestNew_DurableByDefault fails on a store that opens with synchronous=NORMAL:
 // a commit would then not survive a power loss (conduit#3470). 2 is FULL,
-// 1 is NORMAL.
+// 1 is NORMAL. fullfsync and checkpoint_fullfsync must be on in both modes.
 func TestNew_DurableByDefault(t *testing.T) {
 	ctx := context.Background()
 	for name, tc := range map[string]struct {
@@ -70,6 +70,12 @@ func TestNew_DurableByDefault(t *testing.T) {
 				var mode string
 				is.NoErr(c.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode))
 				is.Equal(mode, "wal")
+				// macOS only flushes the drive cache with F_FULLFSYNC.
+				for _, pragma := range []string{"fullfsync", "checkpoint_fullfsync"} {
+					var on int
+					is.NoErr(c.QueryRowContext(ctx, "PRAGMA "+pragma).Scan(&on))
+					is.Equal(on, 1)
+				}
 				is.NoErr(c.Close())
 			}
 		})

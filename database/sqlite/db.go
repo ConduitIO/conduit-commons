@@ -60,7 +60,9 @@ func AllowUnsyncedCommits() Option {
 // synchronous=FULL, so a committed transaction is on stable storage when
 // Commit returns and survives a power loss (invariants 1, 2, 3 and 5 of the
 // Conduit data-integrity rules). The database file stays consistent either
-// way; FULL costs one WAL fsync per commit. Pass AllowUnsyncedCommits to trade
+// way; FULL costs one WAL fsync per commit. On macOS fullfsync and
+// checkpoint_fullfsync are also set, because there a plain fsync does not
+// flush the drive cache; they are no-ops on Linux. Pass AllowUnsyncedCommits to trade
 // this away.
 func New(ctx context.Context, l zerolog.Logger, path, table string, opts ...Option) (*DB, error) {
 	l = l.With().Str("component", "sqlite.DB").Logger()
@@ -250,6 +252,11 @@ func dburl(path, synchronous string) (string, error) {
 	v := url.Values{}
 	v.Add("_pragma", "journal_mode(WAL)")
 	v.Add("_pragma", "synchronous("+synchronous+")")
+	// fullfsync and checkpoint_fullfsync make SQLite use F_FULLFSYNC on macOS,
+	// where a plain fsync does not flush the drive's write cache and
+	// synchronous=FULL alone would not survive a power loss. No-ops elsewhere.
+	v.Add("_pragma", "fullfsync(1)")
+	v.Add("_pragma", "checkpoint_fullfsync(1)")
 	v.Add("_pragma", "temp_store(MEMORY)")
 	v.Add("_pragma", "busy_timeout(10000)")
 
