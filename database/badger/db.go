@@ -95,9 +95,37 @@ func (d *DB) AbandonedWrites() AbandonedWriteStats {
 
 var _ database.DB = (*DB)(nil)
 
+// Option customizes New.
+type Option func(*badger.Options)
+
+// AllowUnsyncedCommits opens the store with SyncWrites=false. A committed
+// transaction then survives a process crash (SIGKILL) but NOT a power loss,
+// kernel panic or hypervisor reset: the write sits in the page cache and the
+// memory-mapped files until the OS flushes them, and an upstream ack released
+// after such a commit can point past the position the store restores. Use it
+// only when losing the tail of committed state on a machine crash is
+// acceptable. The default is durable.
+func AllowUnsyncedCommits() Option {
+	return func(o *badger.Options) { o.SyncWrites = false }
+}
+
 // New returns a DB implementation that fulfills the Store interface.
-func New(l zerolog.Logger, path string) (*DB, error) {
+//
+// Durability: by default the store opens with SyncWrites=true, so
+// Transaction.Commit (and a Set outside a transaction) returns only after the
+// write is on stable storage. A position committed before an upstream ack was
+// released is therefore still there after a power loss (invariants 1, 2, 3 and
+// 5 of the Conduit data-integrity rules). The price is one fsync per commit.
+// A failed fsync is returned by Commit. Pass AllowUnsyncedCommits to trade
+// this away.
+func New(l zerolog.Logger, path string, opts ...Option) (*DB, error) {
 	opt := badger.DefaultOptions(path)
+	// guard: badger-sync-writes-default tests=^TestNew_DurableByDefault$
+	// Invariant 1/2/5: a commit is durable on return, not only process-crash safe.
+	opt.SyncWrites = true
+	for _, o := range opts {
+		o(&opt)
+	}
 	opt.Logger = logger(l.With().Str("component", "badger.DB").Logger())
 
 	db, err := badger.Open(opt)

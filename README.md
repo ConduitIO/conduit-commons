@@ -21,3 +21,15 @@ from their tests. `go test` runs each property 100 times; set `RAPID_CHECKS`
 (or pass `-rapid.checks`) to run more. A failure prints the `-rapid.seed` that
 replays it. The `property-nightly` workflow runs every test whose name
 contains `Property` with `RAPID_CHECKS=20000`.
+
+## Durable state stores
+
+`database/badger` and `database/sqlite` are durable on commit by default:
+badger opens with `SyncWrites: true` and SQLite runs WAL with
+`synchronous=FULL`, so `Commit` returns only after the write is on stable
+storage and survives a power loss, not only a process crash. This costs one
+fsync per commit (measured in
+[ConduitIO/conduit#3477](https://github.com/ConduitIO/conduit/pull/3477)).
+Both constructors take an `AllowUnsyncedCommits()` option that restores the
+old process-crash-only behavior; it is for callers that accept losing the tail
+of committed state on a machine crash. Postgres is unchanged.
