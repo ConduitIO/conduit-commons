@@ -35,7 +35,16 @@ Both constructors take an `AllowUnsyncedCommits()` option that restores the
 old process-crash-only behavior; it is for callers that accept losing the tail
 of committed state on a machine crash. Postgres is unchanged.
 
-Platform note: the power-loss guarantee is verified on Linux. SQLite on macOS
-uses `F_FULLFSYNC` through the pragmas above. Badger syncs its memory-mapped
-log files with `msync(MS_SYNC)`, which does not document a drive-cache flush
-on macOS, so there the guarantee is not claimed beyond an OS crash.
+Platforms: both stores are designed to be power-loss durable on Linux and
+macOS. SQLite on macOS uses `F_FULLFSYNC` through the pragmas above. Badger
+syncs its memory-mapped log files with `msync(MS_SYNC)`, which reaches stable
+storage on Linux but does not flush the drive cache on macOS, so on macOS the
+badger store also issues `fcntl(F_FULLFSYNC)` after every successful commit and
+returns its error if it fails. That costs one drive flush per commit on macOS.
+
+What is tested: the effective options and pragmas read back from an opened
+store, and (macOS) that the flush is issued after each commit, skipped under
+`AllowUnsyncedCommits()`, and that its failure is returned by `Commit`. What is
+not: no test cuts power on either platform; the Linux and drive-cache behavior
+rests on the measurements in the design doc and on the platform's documented
+fsync semantics.

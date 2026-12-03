@@ -426,6 +426,10 @@ func TestDB_Set_HandoffReportsEachOutcomeOnce(t *testing.T) {
 	}
 	var cur atomic.Pointer[current]
 	errCommit := errors.New("injected commit failure")
+	// This test is about who reports an outcome, and it depends on a razor-thin
+	// race right after commit. The platform drive flush (macOS) widens that
+	// window so the "delivered ok" outcome never happens, so leave it out here.
+	db.flush = nil
 	db.commit = func(txn *badger.Txn) error {
 		c := cur.Load()
 		c.cancel()
