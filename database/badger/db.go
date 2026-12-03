@@ -52,6 +52,11 @@ type DB struct {
 	// commit commits a transaction. It is txn.Commit, swapped in tests to
 	// simulate a write that blocks.
 	commit func(*badger.Txn) error
+	// flush makes a successful commit power-loss durable on platforms where
+	// badger's own sync does not (macOS: F_FULLFSYNC). nil when the platform
+	// needs nothing or AllowUnsyncedCommits was passed. closeFlush releases it.
+	flush      func() error
+	closeFlush func() error
 
 	logger zerolog.Logger
 	// abandoned and abandonedFailed count writes Set stopped waiting for,
@@ -95,9 +100,57 @@ func (d *DB) AbandonedWrites() AbandonedWriteStats {
 
 var _ database.DB = (*DB)(nil)
 
+const codeDurabilityUnsupported = "BADGER_DURABILITY_UNSUPPORTED"
+
+// ErrDurabilityUnsupported is returned (wrapped) by New when the store cannot
+// make commits power-loss durable on this filesystem: today, macOS volumes
+// that do not support fcntl(F_FULLFSYNC). The message carries the code
+// BADGER_DURABILITY_UNSUPPORTED. Move the data directory to a local volume, or
+// pass AllowUnsyncedCommits to accept losing recent commits on power loss.
+var ErrDurabilityUnsupported = errors.New("badger: [" + codeDurabilityUnsupported +
+	"] cannot make commits power-loss durable; use a local volume or open with AllowUnsyncedCommits()")
+
+// Option customizes New.
+type Option func(*badger.Options)
+
+// AllowUnsyncedCommits opens the store with SyncWrites=false. A committed
+// transaction then survives a process crash (SIGKILL) but NOT a power loss,
+// kernel panic or hypervisor reset: the write sits in the page cache and the
+// memory-mapped files until the OS flushes them, and an upstream ack released
+// after such a commit can point past the position the store restores. Use it
+// only when losing the tail of committed state on a machine crash is
+// acceptable. The default is durable.
+func AllowUnsyncedCommits() Option {
+	return func(o *badger.Options) { o.SyncWrites = false }
+}
+
 // New returns a DB implementation that fulfills the Store interface.
-func New(l zerolog.Logger, path string) (*DB, error) {
+//
+// Durability: by default the store opens with SyncWrites=true, so
+// Transaction.Commit (and a Set outside a transaction) returns only after the
+// write is on stable storage. A position committed before an upstream ack was
+// released is therefore still there after a power loss (invariants 1, 2, 3 and
+// 5 of the Conduit data-integrity rules). The price is one fsync per commit.
+// A failed fsync is returned by Commit.
+//
+// Platforms: badger syncs its WAL and value log with msync(MS_SYNC) on
+// memory-mapped files. On Linux that reaches stable storage. On macOS it does
+// not flush the drive's write cache, so after every successful commit the store
+// also issues fcntl(F_FULLFSYNC) (one drive flush per commit), and Commit
+// returns that call's error if it fails. There is no fallback to a plain fsync.
+// New probes F_FULLFSYNC once and returns ErrDurabilityUnsupported if the
+// volume does not support it; AllowUnsyncedCommits is the opt-out. Tested: the flush is issued after a
+// commit and its failure is returned (flush_darwin_test.go). Not tested: an
+// actual power cut, on any platform here. Pass AllowUnsyncedCommits to trade
+// this away.
+func New(l zerolog.Logger, path string, opts ...Option) (*DB, error) {
 	opt := badger.DefaultOptions(path)
+	// guard: badger-sync-writes-default tests=^TestNew_DurableByDefault$
+	// Invariant 1/2/5: a commit is durable on return, not only process-crash safe.
+	opt.SyncWrites = true
+	for _, o := range opts {
+		o(&opt)
+	}
 	opt.Logger = logger(l.With().Str("component", "badger.DB").Logger())
 
 	db, err := badger.Open(opt)
@@ -105,11 +158,31 @@ func New(l zerolog.Logger, path string) (*DB, error) {
 		return nil, fmt.Errorf("badger: could not open db: %w", err)
 	}
 
+	var flush, closeFlush func() error
+	if opt.SyncWrites { // false only under AllowUnsyncedCommits
+		// guard: badger-darwin-fullfsync tests=^TestDarwinFullFsync_
+		// Invariant 1/2/5: on macOS msync does not flush the drive cache.
+		flush, closeFlush, err = newFlusher(opt.Dir)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("badger: could not set up durable commits: %w", err)
+		}
+		if flush != nil {
+			if err := probeFlusher(flush, opt.Dir); err != nil {
+				_ = closeFlush()
+				_ = db.Close()
+				return nil, err
+			}
+		}
+	}
+
 	return &DB{
-		db:       db,
-		keyLocks: keyLocks{m: make(map[string]*keyLock)},
-		logger:   l.With().Str("component", "badger.DB").Logger(),
-		commit:   (*badger.Txn).Commit,
+		flush:      flush,
+		closeFlush: closeFlush,
+		db:         db,
+		keyLocks:   keyLocks{m: make(map[string]*keyLock)},
+		logger:     l.With().Str("component", "badger.DB").Logger(),
+		commit:     (*badger.Txn).Commit,
 	}, nil
 }
 
@@ -139,8 +212,36 @@ func (d *DB) Ping(context.Context) error {
 // it. If the context is passed to other functions in this DB the transaction
 // will be used for executing the operation.
 func (d *DB) NewTransaction(ctx context.Context, update bool) (database.Transaction, context.Context, error) {
-	txn := d.db.NewTransaction(update)
+	txn := &transaction{Txn: d.db.NewTransaction(update), db: d}
 	return txn, database.ContextWithTransaction(ctx, txn), nil
+}
+
+// transaction is a badger transaction whose Commit also runs the platform
+// flush, so a caller's Commit is durable on return.
+type transaction struct {
+	*badger.Txn
+	db *DB
+}
+
+// Commit commits the transaction and then flushes the drive cache where the
+// platform needs it. A flush error is returned: the commit may be in the page
+// cache only, so the caller must not release an ack for it.
+func (t *transaction) Commit() error {
+	if err := t.Txn.Commit(); err != nil {
+		return err //nolint:wrapcheck // same error contract as badger.Txn.Commit
+	}
+	return t.db.flushAfterCommit()
+}
+
+// flushAfterCommit runs the platform flush, if any.
+func (d *DB) flushAfterCommit() error {
+	if d.flush == nil {
+		return nil
+	}
+	if err := d.flush(); err != nil {
+		return fmt.Errorf("badger: commit applied but not flushed to stable storage: %w", err)
+	}
+	return nil
 }
 
 // Close waits for Set writes still in flight, including ones whose caller
@@ -152,6 +253,9 @@ func (d *DB) Close() error {
 	d.closed = true
 	d.closeMu.Unlock()
 	d.inflight.Wait()
+	if d.closeFlush != nil {
+		defer d.closeFlush() //nolint:errcheck // read-only directory handle
+	}
 	if err := d.db.Close(); err != nil {
 		return fmt.Errorf("failed to close badger db: %w", err)
 	}
@@ -309,6 +413,9 @@ func (d *DB) setAndCommit(key string, value []byte) error {
 	if err := commit(txn); err != nil {
 		return fmt.Errorf("badger: could not commit transaction setting key %q: %w", key, err)
 	}
+	if err := d.flushAfterCommit(); err != nil {
+		return fmt.Errorf("badger: could not commit transaction setting key %q: %w", key, err)
+	}
 	return nil
 }
 
@@ -360,11 +467,13 @@ func (d *DB) getKeysWithTxn(txn *badger.Txn, prefix string) ([]string, error) {
 // getTxn takes the transaction out of the context and returns it. If the
 // context does not contain a transaction it returns nil.
 func (d *DB) getTxn(ctx context.Context) *badger.Txn {
-	txn, ok := database.TransactionFromContext(ctx).(*badger.Txn)
-	if !ok {
-		return nil
+	switch txn := database.TransactionFromContext(ctx).(type) {
+	case *transaction:
+		return txn.Txn
+	case *badger.Txn:
+		return txn
 	}
-	return txn
+	return nil
 }
 
 // keyLocks hands out one lock per key. Entries exist only while a lock is
