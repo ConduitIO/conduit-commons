@@ -35,3 +35,23 @@ func TestDB(t *testing.T) {
 	})
 	database.AcceptanceTest(t, badger)
 }
+
+// TestNew_DurableByDefault fails on a store that opens with SyncWrites=false:
+// a commit would then not survive a power loss (conduit#3470).
+func TestNew_DurableByDefault(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opts []Option
+		want bool
+	}{
+		"default":                {nil, true},
+		"allow unsynced commits": {[]Option{AllowUnsyncedCommits()}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			is := is.New(t)
+			db, err := New(zerolog.Nop(), filepath.Join(t.TempDir(), "badger.db"), tc.opts...)
+			is.NoErr(err)
+			t.Cleanup(func() { _ = db.Close() })
+			is.Equal(db.db.Opts().SyncWrites, tc.want)
+		})
+	}
+}

@@ -417,7 +417,13 @@ func TestDB_Set_HandoffReportsEachOutcomeOnce(t *testing.T) {
 
 	var logs syncBuffer
 	path := filepath.Join(t.TempDir(), "badger.db")
-	db, err := New(zerolog.New(&logs), path)
+	// This test is about who reports an outcome, not durability, and it needs
+	// a razor-thin race right after commit. Synced writes (the default) make
+	// the commit slower than the cancel, so "delivered ok" can fail to occur;
+	// open unsynced to keep the race tight. It is still flaky under -race on
+	// darwin, and on origin/main before the durable default:
+	// https://github.com/ConduitIO/conduit-commons/issues/373
+	db, err := New(zerolog.New(&logs), path, AllowUnsyncedCommits())
 	is.NoErr(err)
 
 	type current struct {
