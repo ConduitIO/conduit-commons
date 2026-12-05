@@ -37,11 +37,44 @@ type DB struct {
 
 var _ database.DB = (*DB)(nil)
 
+// Option customizes New.
+type Option func(*options)
+
+type options struct {
+	synchronous string
+}
+
+// AllowUnsyncedCommits opens the store with synchronous=NORMAL. In WAL mode a
+// commit then survives a process crash but NOT a power loss or kernel panic:
+// the WAL is synced at checkpoints, not at commit, so the newest commits can
+// be rolled back. An upstream ack released after such a commit can point past
+// the position the store restores. Use it only when losing the tail of
+// committed state on a machine crash is acceptable. The default is durable.
+func AllowUnsyncedCommits() Option {
+	return func(o *options) { o.synchronous = "NORMAL" }
+}
+
 // New initializes the database structures needed by DB.
-func New(ctx context.Context, l zerolog.Logger, path, table string) (*DB, error) {
+//
+// Durability: by default every connection runs journal_mode=WAL with
+// synchronous=FULL, so a committed transaction is on stable storage when
+// Commit returns and survives a power loss (invariants 1, 2, 3 and 5 of the
+// Conduit data-integrity rules). The database file stays consistent either
+// way; FULL costs one WAL fsync per commit. On macOS fullfsync and
+// checkpoint_fullfsync are also set, because there a plain fsync does not
+// flush the drive cache; they are no-ops on Linux. Pass AllowUnsyncedCommits to trade
+// this away.
+func New(ctx context.Context, l zerolog.Logger, path, table string, opts ...Option) (*DB, error) {
 	l = l.With().Str("component", "sqlite.DB").Logger()
 
-	dbpath, err := dburl(path)
+	// guard: sqlite-synchronous-full-default tests=^TestNew_DurableByDefault$
+	// Invariant 1/2/5: a commit is durable on return, not only process-crash safe.
+	o := options{synchronous: "FULL"}
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	dbpath, err := dburl(path, o.synchronous)
 	if err != nil {
 		return nil, fmt.Errorf("failed to construct db path: %w", err)
 	}
@@ -215,10 +248,15 @@ func (d *DB) getTxn(ctx context.Context) *Transaction {
 	return txn
 }
 
-func dburl(path string) (string, error) {
+func dburl(path, synchronous string) (string, error) {
 	v := url.Values{}
 	v.Add("_pragma", "journal_mode(WAL)")
-	v.Add("_pragma", "synchronous(NORMAL)")
+	v.Add("_pragma", "synchronous("+synchronous+")")
+	// fullfsync and checkpoint_fullfsync make SQLite use F_FULLFSYNC on macOS,
+	// where a plain fsync does not flush the drive's write cache and
+	// synchronous=FULL alone would not survive a power loss. No-ops elsewhere.
+	v.Add("_pragma", "fullfsync(1)")
+	v.Add("_pragma", "checkpoint_fullfsync(1)")
 	v.Add("_pragma", "temp_store(MEMORY)")
 	v.Add("_pragma", "busy_timeout(10000)")
 
