@@ -66,6 +66,7 @@ type ValidationGreaterThan struct {
 
 func (v ValidationGreaterThan) Type() ValidationType { return ValidationTypeGreaterThan }
 func (v ValidationGreaterThan) Value() string        { return strconv.FormatFloat(v.V, 'f', -1, 64) }
+
 func (v ValidationGreaterThan) Validate(value string) error {
 	val, err := strconv.ParseFloat(value, 64)
 	if err != nil {
@@ -144,6 +145,6 @@ func jsonMarshalValidation(v Validation) ([]byte, error) {
 	//nolint:wrapcheck // no need to wrap this error, this will be called by the JSON lib itself
 	return json.Marshal(map[string]any{
 		"type":  v.Type(),
-		"value": v.Value(), //nolint:goconst // the other occurrences are test fixtures
+		"value": v.Value(),
 	})
 }
