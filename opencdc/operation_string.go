@@ -19,9 +19,9 @@ const _Operation_name = "createupdatedeletesnapshot"
 var _Operation_index = [...]uint8{0, 6, 12, 18, 26}
 
 func (i Operation) String() string {
-	idx := int(i) - 1
-	if i < 1 || idx >= len(_Operation_index)-1 {
+	if i < 1 || i > 4 {
 		return "Operation(" + strconv.FormatInt(int64(i), 10) + ")"
 	}
+	idx := int64(i) - 1
 	return _Operation_name[_Operation_index[idx]:_Operation_index[idx+1]]
 }
